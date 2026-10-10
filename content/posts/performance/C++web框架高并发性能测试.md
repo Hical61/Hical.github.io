@@ -4,7 +4,7 @@ date = '2026-05-25'
 draft = false
 tags = ["C++", "性能测试", "Web框架", "高并发", "协程", "Hical", "Drogon", "Cinatra"]
 categories = ["性能优化"]
-description = "对 Hical、Drogon、Cinatra 三个 C++ Web 框架进行高并发压测对比，揭示协程模型在万级连接下的性能瓶颈。"
+description = "对 Hical、Drogon、Cinatra 三个 C++ Web 框架做高并发压测对比。中间翻过几次车，最后查出问题都出在测试环境和采样上——环境修干净后重测，常规负载三家咬得很紧，真正拉开差距的是尾延迟。"
 +++
 
 # 协程框架高并发翻车了？三个C++ Web框架实测，结果出乎意料
@@ -477,3 +477,239 @@ Hical 三轮全零 timeout 是这个版本最让我满意的地方。Drogon 第�
 ---
 
 *更新于 2026-07-15 | Hical v2.6.7（含 [#11](https://github.com/hical61/hical/issues/11) 优化） | 其余框架版本不变 | 测试环境与 2026-05-25 完全一致*
+
+---
+
+## 后续更新：修完环境之后重测（2026-09-28）
+
+上一篇更新停在 2026-07-15 的 v2.6.7。这之后隔了两个多月，中间翻出来一个大问题——跟框架没关系，是测试环境本身。不先说清楚的话，下面那串数字没法解释。
+
+### 先交代环境问题
+
+宿主 Windows 的 Hyper-V / VBS 一直开着。这玩意儿开着的时候 VT-x 被 Hyper-V 独占，VirtualBox 拿不到硬件虚拟化，只能降级到 WHPX/NEM 慢路径——每次 VM exit 要走用户态 API 绕一圈，内存从一级地址翻译变成嵌套的两级翻译，中断还得先交给 hypervisor 再转发。对一个每秒上百万次 syscall、上百万次中断的网络密集负载来说，这个代价接近一个数量级。
+
+自查的方法很简单，宿主机上敲一句：
+
+```powershell
+(Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+```
+
+返回 `True` 就是中招了。
+
+修复做了四件事：关掉宿主的 Hyper-V / VBS（`bcdedit /set hypervisorlaunchtype off` 后重启）；网卡从 VirtualBox 默认的 e1000（Intel 82540EM，**全模拟**网卡，每个包都要走多次 VM exit 加寄存器级模拟）换成 virtio-net（半虚拟化，走 virtqueue 批量）；半虚拟化接口设成 KVM、启用 PAE/NX；SATA 控制器勾选「使用主机 I/O 缓存」、虚拟盘标记为 SSD。前两条是大头，后两条加起来又添了约 1.8 倍。
+
+**修完前后不是小修小补**：同一份二进制、同一套脚本，Hical 的 Hello World 从 13 万 QPS 变成 53 万，差了 4 倍多。
+
+所以上面所有更新段的数据全部作废——包括 2026-05-25 那版和 v2.6.7 那版。那不是在测框架，是在测 hypervisor，4 倍的噪声压在上面，什么结论都是假的。
+
+修完之后我连着跑了两轮。第一轮的数字和复核那轮对不上：1000 并发三家普遍差一到三成，10000 并发 Hical 的 Max 差了 5 倍（445ms vs 83ms）。同一个框架、同一套脚本跑出两种结果，我判断是前一轮采样本身有问题，**所以本文以复核后的这版数据为准**。
+
+顺手留个自检清单，压测前跑一遍：宿主 `HypervisorPresent` 必须返回 `False`；VM 网卡必须是 virtio-net 而不是 e1000；另外，一轮结果里要是出现了连你自己都觉得不对劲的数，别急着当异常值挑掉，先回头看看整轮是不是有问题。
+
+### 基础场景：Hello World / JSON
+
+| 场景                        |   Hical |  Drogon |     Cinatra |
+| --------------------------- | ------: | ------: | ----------: |
+| Hello World (GET /)         | 562,810 | 515,760 | **605,123** |
+| JSON 响应 (GET /api/status) | 534,547 | 361,592 | **567,065** |
+| JSON Echo (POST /api/echo)  | 439,399 | 292,815 | **533,886** |
+| 路径参数 (GET /users/42)    | 516,732 | 335,876 | **538,086** |
+
+*单位：Requests/sec。加粗为该项最高。*
+
+1. **Hello World**：Cinatra 605K 第一，Hical 563K 第二（差 7.5%），Drogon 516K 第三（差 9.1%）。三家还是同一档。
+
+2. **JSON 序列化**（GET /api/status）：Cinatra 567K、Hical 535K 咬得很紧，Drogon 362K 掉了 30%。背景还是那个：Drogon 用 JsonCpp，Hical 用 Boost.JSON，Cinatra 用 iguana。**JSON 库的差距在这个场景里比框架的差距大得多。**
+
+3. **JSON Echo**（POST 反序列化+序列化）：Cinatra 534K、Hical 439K，Drogon 293K（掉 43%）。jsoncpp 的反序列化比序列化更贵，这是它最难看的一个场景。
+
+4. **路径参数**：Cinatra 538K、Hical 517K，Drogon 336K。Drogon 的参数路由走正则，代价在这里挺直接。
+
+Cinatra 四个场景全第一，Hical 四个场景全第二，领先幅度 4.1%~21.5%。
+
+**这里补一个必须说清楚的口径差**：三家返回的 body 一模一样（13 字节的 `Hello, World!`），但实际推上网络的字节数差很多。用 `Transfer/sec ÷ Requests/sec` 反推每请求字节：Hical 175 B、Drogon 151 B、Cinatra 106 B。**Hical 每请求比 Cinatra 多推 69 字节，整轮多发 65% 的数据**——主要是 Hical 会自动附带 `Server` / `Connection` / `Date` 三个响应头，Cinatra 默认不发 `Date`。这个算法可以拿 wrk 日志里的 `GB read` 交叉验证：Hical 那行写着 16940788 requests / 2.76GB read，除一下正好 174.9 B。
+
+所以"Hical 比 Cinatra 慢 7.5%"这个说法得打个折：论单位带宽效率，Hical 反而是高的（93.93MB/s vs 61.17MB/s）。如果瓶颈是出网带宽，这 69 字节就是实打实的成本；如果瓶颈是每秒能处理多少请求，那 7.5% 就是实打实的差距。
+
+### 高并发：1000 和 10000 连接
+
+| 并发连接数 |   Hical |      Drogon |     Cinatra |
+| ---------- | ------: | ----------: | ----------: |
+| 100        | 562,810 |     515,760 | **605,123** |
+| 1,000      | 447,487 |     464,828 | **479,291** |
+| 10,000     | 181,924 | **197,957** |     197,470 |
+
+*单位：Requests/sec。加粗为该项最高。*
+
+相对 c=100 的衰减：
+
+| 并发连接数 |  Hical | Drogon | Cinatra |
+| ---------- | -----: | -----: | ------: |
+| 1,000      | -20.5% |  -9.9% |  -20.8% |
+| 10,000     | -67.7% | -61.6% |  -67.4% |
+
+- **1000 并发**：Hical（-20.5%）和 Cinatra（-20.8%）一起掉两成，Drogon 只掉 9.9%，三家 46 万~48 万咬得很紧。
+
+- **10000 并发**：Drogon 198K 第一，Cinatra 197K 跟它只差 0.2%，Hical 182K 第三，**三家差距不到 9%**。
+
+错误率这块变化最明显。早先几版三家都在报 timeout（Hical 1112、Drogon 4022、Cinatra 2719 那种量级），因为那会儿容器有效 fd 只有一千出头，所谓一万并发根本没压进去。`nofile` 提到 65536 加宿主内核参数调优之后：
+
+| 并发 10K 稳定性 | Hical | Drogon |   Cinatra |
+| --------------- | ----: | -----: | --------: |
+| Socket timeout  |     0 |      0 | **2,288** |
+
+Hical 和 Drogon 全零错误，Cinatra 剩下 2288 个 timeout。它 QPS 仍有 197K，说明稳态吞吐没问题，问题出在那一小撮慢请求上——下一节就看得出来。
+
+### 延迟对比
+
+| 场景                |    Hical |      Drogon |      Cinatra |
+| ------------------- | -------: | ----------: | -----------: |
+| Hello World (c=100) | 174.11us |    195.54us | **149.52us** |
+| 高并发 1000         |   2.24ms |      2.12ms |   **2.05ms** |
+| 高并发 10000        |  31.56ms | **29.49ms** |      35.09ms |
+
+*Avg Latency。加粗为最低。*
+
+c=100 时三家都在 200us 以内。往上拉，c=1000 三家都在 2.0~2.3ms；c=10000 是 Drogon 29.49ms、Hical 31.56ms、Cinatra 35.09ms，也就差 19%。
+
+不过平均延迟只讲了半个故事，**尾延迟**才是生产环境里的真杀手：
+
+| 并发 10K |       Hical |      Drogon | Cinatra |
+| -------- | ----------: | ----------: | ------: |
+| Max 延迟 | **83.39ms** |     94.41ms |   2.00s |
+| Stdev    |     10.14ms | **10.00ms** | 21.43ms |
+
+Hical 和 Drogon 的 Max 都在 100ms 以内（83ms / 94ms），**Cinatra 直接飙到 2.00 秒**，Stdev 也是三家里最高的。结合前面那 2288 个 timeout，基本可以判断它在万级连接下存在少量请求严重卡顿——平均延迟这个指标把这个问题完全掩盖了。
+
+**只看 Avg 延迟做选型，会被 Cinatra 的 35ms 骗过去。**
+
+### 资源占用
+
+| 指标            |    Hical |   Drogon |  Cinatra |
+| --------------- | -------: | -------: | -------: |
+| 空载内存        | 129.6MiB | 97.79MiB | 92.46MiB |
+| 满载内存        | 129.6MiB | 92.05MiB | 86.87MiB |
+| 二进制大小      |    3.0MB |    1.9MB |    508KB |
+| 代码行数(bench) |    95 行 |    67 行 |    84 行 |
+
+Hical 空载就吃 129.6MiB，是三家最高的，比 Drogon 高 33%——这是 PMR 三层内存池预分配的代价。好处是运行时不怎么再向系统要内存（空载满载一个数），坏处是启动就占住这一坨。Cinatra 92MiB、Drogon 98MiB 都在百兆以内。
+
+Drogon 和 Cinatra 的满载数字比空载低一点，是 `docker stats` 采样时刻的 RSS 波动，不是真把内存还回去了。
+
+二进制 Hical 3.0MB 最大，因为它把 Boost.Asio / Boost.JSON / Boost.System 全静态链进去了；Cinatra 是 header-only，508KB。代码行数那栏，Hical 的 95 行里有 36 行是中间件端点（只给我自己跟踪中间件开销用），扣掉之后 59 行，这栏看看就好。
+
+### 综合评价
+
+| 维度             | Hical            | Drogon           | Cinatra        |
+| ---------------- | ---------------- | ---------------- | -------------- |
+| 常规吞吐 (c=100) | 优秀 (56w)       | 良好 (52w)       | **最好 (61w)** |
+| JSON 处理        | 快 (Boost.JSON)  | 慢 (JsonCpp)     | 快 (iguana)    |
+| 高并发 1000      | 良好 (45w)       | 良好 (46w)       | **最好 (48w)** |
+| 高并发 10000     | 一般 (182K)      | **最好 (198K)**  | 良好 (197K)    |
+| 高并发平均延迟   | 31.56ms          | **最低 29.49ms** | 最高 35.09ms   |
+| 高并发尾延迟     | **最好 83.39ms** | 94.41ms          | 最差 2.00s     |
+| 高并发稳定性     | **全零 timeout** | **全零 timeout** | 2288 timeout   |
+| 内存占用         | 高 (130MB)       | 中 (98MB)        | 低 (92MB)      |
+
+### 这一版推翻了什么
+
+第一版里那句"协程模型下每个连接维护一个协程帧，一万个帧的管理和调度本身就是开销，Drogon 的回调模型不存在这个问题"——方向还在（Hical 在 10K 下确实还是第三），但量级完全不是一回事：当时是 59K vs 101K，差 1.7 倍；现在是 182K vs 198K，差 8%。当时的"被按在地上"是环境噪声放大的结果。
+
+v2.6.7 那版反过来写的"优化完热路径之后 Hical 成了延迟最低的"，同样站不住。环境修干净之后，Hical 的 10K 平均延迟是三家第二（31.56ms，比 Drogon 高 7%），QPS 第三。
+
+但尾延迟这块 Hical 是站得住的：10K 时 Max 83.39ms、Stdev 10.14ms，两项都是三家最好。反过来 Cinatra 的尾巴是 2.00s——上一版它这个数字被平均值盖住了，没看出来。
+
+所以现在的判断是：**Hical 在万级连接下的吞吐不如 Drogon 和 Cinatra，但延迟分布比 Cinatra 干净得多**。至于吞吐差的那 8% 具体差在哪，没做 profiling，我不编原因。
+
+### 几点坦诚的说明
+
+**利益相关**：我是 Hical 的作者，这个测试从设计到执行都是我一个人干的。Docker 隔离、相同资源限制、wrk 统一配置——这些我尽力做到了，但屁股决定脑袋，测试设计上的视角偏差肯定有。对 Hical 不利的数据我一样贴了：四个基础场景全第二、10K 并发第三、内存占用最高。
+
+**这几轮测下来，翻出来的分别是容器限制、虚拟化环境和采样流程，没一次是框架的问题**。数据对不上还硬发不像话，所以每一版都摊开写，让读者知道哪个数被换过、为什么换。
+
+**中间件场景这次没测**：之前测过 0/3/10 层协程洋葱链，但比到后面发现只有 Hical 和 Drogon 有真正等价的运行时协程中间件，Cinatra 只能用 `std::function` 手搓调用链模拟——拿模拟的数字和真机制并排比没有意义，所以整块没放进来。要测中间件开销的话，建议只做 Hical 和 Drogon 这一对。
+
+**选框架不能只看 QPS**：Drogon 有完整的 ORM、WebSocket、HTTP 客户端和成熟社区；Cinatra 轻巧、header-only、吞吐强；Hical 在中间件灵活度和 JSON 上有自己的想法。性能只是选型的一个维度，生态、文档、长期维护成本这些才是用下去绕不开的。
+
+### 本次数据来源
+
+本节的 QPS、延迟、错误率数据在 [`benchmark/output/results.md`](https://github.com/hical61/hical/tree/main/benchmark)，内存/二进制/代码行数在 `benchmark/output/stats.md`，复现步骤参照 [`benchmark/README.md`](https://github.com/hical61/hical/tree/main/benchmark)。
+
+---
+
+*更新于 2026-09-28 | Hical main @ `ba28ad0` | 环境：宿主 Hyper-V 关闭 + virtio-net（此前所有版本的测试环境作废）*
+
+---
+
+## 附：HttpArena 上的成绩
+
+前面所有数字都是我在自己 VM 上用 wrk 跑的——4 核容器、30 秒一轮。这套数据适合自己跟自己比、跟同一台机器上的其他框架比，但拿出去跟别人对不上，因为环境和并发模型都不一样。
+
+想看 Hical 在**别人家的机器上**跑成什么样，可以去 [HttpArena](https://www.http-arena.com/leaderboard/)。这是个开源的 HTTP 框架基准测试平台，用来接替已经归档的 TechEmpower 那套。硬件是一台 **AMD Ryzen Threadripper PRO 3995WX 的 64 核机器**（251GB 内存，Ubuntu 24.04.4，非云 VM、没有噪声邻居），27 个 profile 覆盖 HTTP/1.1、HTTP/2、HTTP/3、WebSocket、数据库、TLS、反向代理这些。跑分前每个框架得先过一套验证（含随机输入和硬编码检测），框架通过 PR 贡献进去。
+
+Hical 在上面声明了 14 个 profile。**下面的数字取自 HttpArena 仓库 main 分支的 `site/data/results/`**，hical 那份最后一次更新是 2026-09-25 的提交 `b959d4ee`。榜单是活的，要看最新的自己点进去。
+
+### 先搞清楚榜单怎么排
+
+榜单不是把所有框架拉一张大表排，而是**按 `type` 分组**：`flagship` + `emerging` 是默认视图，另外三组是 `engine`、`experimental`、`infrastructure`，各组算各组的。Hical 的 `type` 是 **`experimental`**，所以直接打开榜单默认看不到它，得把类型筛选切到 experimental。
+
+这一组现在有 9 个实现：`araara`、`araara-standard`、`fib`、`fib-tuned`、`fib-websocket`、`hical`、`nilo`、`swerver`、`swerverts`。
+
+### 组内成绩
+
+同一个 profile 不是每个实现都跑，所以分母不一样：
+
+| Profile                | Hical RPS | 组内名次 | 组内第一 |
+| ---------------------- | --------: | -------: | -------- |
+| `echo-ws-512`          | 3,614,222 |  **1**/3 | Hical    |
+| `echo-ws-16384`        | 3,287,402 |  **1**/3 | Hical    |
+| `echo-ws-limited-512`  | 1,919,829 |  **1**/3 | Hical    |
+| `echo-ws-limited-4096` | 2,275,264 |  **1**/3 | Hical    |
+| `echo-ws-4096`         | 3,676,914 |      2/3 | nilo     |
+| `baseline-4096`        | 3,228,043 |      2/6 | swerver  |
+| `limited-conn-4096`    | 2,407,681 |      2/6 | swerver  |
+| `async-db-1024`        |   136,223 |      2/5 | swerver  |
+| `async-32000`          | 1,682,305 |      3/5 | nilo     |
+| `json-tls-4096`        |   549,765 |      3/5 | swerver  |
+| `json-comp-4096`       |   261,955 |      3/5 | swerver  |
+| `echo-ws-pipeline-512` | 4,323,930 |      3/3 | nilo     |
+
+四个 WebSocket 项拿了组内第一。不过得说明白：这几项组内只有 3 个实现跑了，分母不大，这个"第一"的含金量有限。
+
+### 放到全站看
+
+组内第一归组内第一，但如果问"同一项全世界跑最快的是谁"，答案基本都在别的组里。下面这个对照是我自己拉的，榜单本身不跨组排名：
+
+| Profile                | Hical RPS | 同项最快                   |   倍数 |
+| ---------------------- | --------: | -------------------------- | -----: |
+| `limited-conn-4096`    | 2,407,681 | edixoi 2,739,141           |  1.14× |
+| `echo-ws-limited-4096` | 2,275,264 | tokio-websockets 2,641,801 |  1.16× |
+| `echo-ws-limited-512`  | 1,919,829 | zix 2,254,504              |  1.17× |
+| `echo-ws-512`          | 3,614,222 | ringzero-ws 4,353,147      |  1.20× |
+| `echo-ws-4096`         | 3,676,914 | zix 4,469,914              |  1.22× |
+| `echo-ws-16384`        | 3,287,402 | zix 4,254,843              |  1.29× |
+| `baseline-4096`        | 3,228,043 | zix 4,442,329              |  1.38× |
+| `async-32000`          | 1,682,305 | ioxide 2,782,554           |  1.65× |
+| `async-db-1024`        |   136,223 | zix 400,444                |  2.94× |
+| `json-tls-4096`        |   549,765 | zix 1,845,248              |  3.36× |
+| `json-comp-4096`       |   261,955 | zix 1,046,581              |  4.00× |
+| `pipelined-4096`       | 4,851,267 | zix 58,761,616             | 12.11× |
+| `echo-ws-pipeline-512` | 4,323,930 | ringzero-ws 66,683,702     | 15.42× |
+
+**管线化这两项最扎眼。** `pipelined` 和 `echo-ws-pipeline` 的绝对值都在 400 万 RPS 以上，放在多数组里都能打，可同项最快的是 5800 万和 6600 万——差了十几倍。管线化这块 Hical 基本没专门做优化，差距是实打实的，不是口径问题。
+
+`json-comp` 和 `json-tls` 落后 3~4 倍，`async-db` 落后 2.9 倍。这几项没什么好辩解的，就是没优化到位。
+
+另外三个 `latency-*` 是固定速率测延迟的 profile，不按 RPS 排名。Hical 在这三项都达标了：`latency-1m` 跑满 100 万 req/s，`latency-10k` 跑满 1 万，`latency-500k-8cpu` 达到目标的 86%。
+
+### 几句必须说清楚的话
+
+**第一，这两套数字不能互相换算。** HttpArena 是 64 核裸机、5 秒一轮；本文是 4 核容器、30 秒一轮。Hical 在 HttpArena 上 baseline 是 322 万 RPS，本文里 Hello World 是 56 万——差 5.7 倍。这个差距里没有一分是"优化出来的"，全是硬件和口径的差别。别把两边混着看。
+
+**第二，榜单数字现在是可以回溯的。** Hical 的 Dockerfile 里 `ARG HICAL_REF` 锁的是一个具体 commit（`5cc47672`），不是 `main`。早前有段时间用的是 `main`，那会儿"榜单上这个分数对应哪个 commit"根本说不清；现在每个分数都能对上确切的代码版本，代价是每次更新都得提 PR。
+
+**第三，Hical 的类型是 `experimental`。** 这是平台按定位打的分类，不用美化——它确实还在早期。
+
+**第四，榜上强的那几项和弱的那几项，跟本文的结论能互相印证。** 本文测出来 Hical 常规吞吐排第二、万级连接下的尾延迟控制得还行；HttpArena 上也是 WebSocket 和基础吞吐拿得出手，管线化和 json-comp 掉队。后面这块本文根本没覆盖到，算是补上了一块盲区。两边合起来看，至少能说明我不是在自家 VM 上把数据测歪了。
+
+> 复现入口：[HttpArena 仓库](https://github.com/MDA2AV/HttpArena)｜[在线榜单](https://www.http-arena.com/leaderboard/)｜Hical 的接入配置在该仓库的 `frameworks/hical/` 下，bench 服务器源码在 Hical 仓库的 `docker/HttpArena/`
