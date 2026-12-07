@@ -12,8 +12,6 @@ description = "从架构设计、异步模型、内存管理、功能完整度�
 
 > 如果你在 2026 年启动一个需要 C++ Web 服务的项目，面前摆着 Drogon、Cinatra、Crow、Oat++ 和 Hical 五个选择，该怎么选？本文从架构、异步模型、内存管理、功能完整度、开发体验和性能数据口径六个维度横着比一遍。
 
-> Hical 部分基于 v2.7.3 及当前主干。另外四家的功能描述和性能结论沿用原有测试，这次没有重新压测它们。
-
 ---
 
 ## 一句话概括
@@ -385,9 +383,3 @@ HttpArena 是套独立基准，同一台机器、同一个负载发生器跑所�
 - **Cinatra**: [GitHub](https://github.com/qicosmos/cinatra) | [yalantinglibs](https://github.com/alibaba/yalantinglibs)
 - **Crow**: [GitHub](https://github.com/CrowCpp/Crow)
 - **Oat++**: [GitHub](https://github.com/oatpp/oatpp)
-
----
-
-> 我是 Hical 的作者，写对比难免带点偏好。数据基于 **v2.7.3**（2026-11 发布，加上主干上还没发的改动），性能数字来自本地 4 核容器 wrk 实测和 HttpArena 公开榜单。另外四家的功能描述和性能结论沿用原有测试，这次没重测。
->
-> 还有个偏差得自己承认：这文章写在 Hical 上，功能清单天然比另外四家细一大截。真拿它做决策，请把功能表当成「Hical 有什么」来看，另外四家还是以官方文档为准。
